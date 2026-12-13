@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Klavier-Übung</title>
+<style>
+:root{color-scheme:dark;--bg:#000;--bar:#0d1016;--ink:#e6eaf0;--mute:#9aa5b6;--acc:#6f93ff;--accfg:#0d1220;--line:#2a3342;--ok:#4cc380;--bad:#ff7b72;
+box-sizing:border-box}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.3 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;height:100dvh;overflow:hidden;
+padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+#bar{flex:none;height:42px;display:flex;align-items:center;gap:6px;padding:0 8px;background:var(--bar);overflow-x:auto;white-space:nowrap}
+.btn,button{font:inherit;border:1px solid var(--line);background:#161b24;color:var(--ink);border-radius:7px;padding:5px 10px;cursor:pointer}
+.btn.main{background:var(--acc);color:var(--accfg);border-color:var(--acc)}
+.btn:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+#midi{color:var(--mute);font-size:12px;margin-left:4px}#midi.ok{color:var(--ok)}#midi.bad{color:var(--bad)}
+#want{font:600 17px Georgia,serif;margin-left:auto;padding-left:10px}
+#stat{color:var(--mute);font-size:12px}
+.sl{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--mute)}
+.sl input{width:90px}
+#tg{position:fixed;top:calc(env(safe-area-inset-top,0px) + 4px);right:calc(env(safe-area-inset-right,0px) + 6px);z-index:5;opacity:.75;padding:3px 9px}
+body.nobar #bar{display:none}
+#rot{display:none;flex:none;background:#2a2410;font-size:12px;padding:3px 8px}
+@media (orientation:portrait){#rot{display:block;color:#f5d98a}}
+#kb{flex:var(--k,67) 1 0;min-height:0;width:100%;display:block}
+#scorewrap{flex:var(--s,33) 1 0;min-height:0;background:#fff;position:relative;overflow:hidden;display:flex;align-items:center}
+#score{position:relative;width:100%;transition:transform .25s ease;will-change:transform}
+</style>
+</head>
+<body>
+<header id="bar">
+<label class="btn main">Noten laden<input id="file" type="file" accept=".musicxml,.xml,.mxl" hidden></label>
+<button id="demo">Demo</button><button id="restart" title="Neu starten">↺</button><button id="skip">Weiter</button><button id="conn">MIDI</button><button id="full">Vollbild</button>
+<label class="sl">Noten <input id="zn" type="range" min="0.5" max="2" step="0.05" value="1"></label>
+<label class="sl">Tasten <input id="zk" type="range" min="30" max="80" step="1" value="67"></label>
+<span id="midi">MIDI wird gesucht …</span>
+<span id="want"></span><span id="stat"></span>
+</header>
+<button id="tg" title="Leiste ein/aus">☰</button>
+<div id="rot">Für die beste Ansicht das Gerät quer halten.</div>
+<canvas id="kb" aria-label="Klaviatur mit 88 Tasten"></canvas>
+<div id="scorewrap"><div id="score"></div></div>
+<script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1.8.9/build/opensheetmusicdisplay.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const NAMES=["C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"];
+const name=m=>NAMES[m%12]+(Math.floor(m/12)-1);
+const note4=n=>'<note><pitch><step>'+n[0]+'</step><octave>'+n[1]+'</octave></pitch><duration>1</duration><type>quarter</type></note>';
+const DEMO='<?xml version="1.0" encoding="UTF-8"?><score-partwise version="3.1"><part-list><score-part id="P1"><part-name>Demo</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>'+["C4","D4","E4","F4"].map(note4).join("")+'</measure><measure number="2">'+["G4","A4","B4","C5"].map(note4).join("")+'</measure></part></score-partwise>';
+
+let osmd=null,steps=[],pos=0,req=new Set(),struck=new Set(),held=new Set(),errors=0,total=0,done=false,viewT=0,anim=0;
+const kb=$("kb"),ctx=kb.getContext("2d");
+const LOW=21,HIGH=108,HAND=["#ef4444","#3b82f6"],SPAN=1.5;
+const isBlack=m=>[1,3,6,8,10].includes(m%12);
+const whites=[];for(let m=LOW;m<=HIGH;m++) if(!isBlack(m)) whites.push(m);
+
+function draw(){
+  const r=kb.getBoundingClientRect(),W=r.width||600,H=r.height||300,dpr=window.devicePixelRatio||1;
+  if(kb.width!==Math.round(W*dpr)||kb.height!==Math.round(H*dpr)){kb.width=Math.round(W*dpr);kb.height=Math.round(H*dpr);}
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  const ww=W/whites.length,fallH=H*0.5,kh=H-fallH,bh=kh*0.62,bw=ww*0.6;
+  const xs={},wd={};
+  whites.forEach((m,i)=>{xs[m]=i*ww;wd[m]=ww;});
+  for(let m=LOW;m<=HIGH;m++) if(isBlack(m)){xs[m]=xs[m-1]+ww-bw/2;wd[m]=bw;}
+  ctx.fillStyle="#07090d";ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle="#161a22";ctx.lineWidth=1;
+  whites.forEach((m,i)=>{ctx.beginPath();ctx.moveTo(i*ww,0);ctx.lineTo(i*ww,fallH);ctx.stroke();});
+  const color={};
+  const cur=(!done&&steps[pos])?steps[pos].notes:[];
+  cur.forEach(n=>{color[n.m]=HAND[n.h];});
+  held.forEach(m=>{color[m]=req.has(m)?"#34d399":"#f59e0b";});
+  const k=fallH/SPAN;
+  for(let j=pos;j<steps.length&&!done;j++){
+    const dt=steps[j].t-viewT;
+    if(dt>SPAN) break;
+    for(const n of steps[j].notes){
+      const b=Math.max(dt,0)*k,h=Math.min(n.len*k,fallH-b)-2;
+      if(h<=0) continue;
+      ctx.fillStyle=HAND[n.h];ctx.fillRect(xs[n.m]+1,fallH-b-h-1,wd[n.m]-2,h);
+    }
+  }
+  whites.forEach(m=>{
+    ctx.fillStyle=color[m]||"#f4f1e8";ctx.fillRect(xs[m]+0.5,fallH,ww-1,kh);
+    if(m%12===0){ctx.fillStyle="#666";ctx.font="9px system-ui,sans-serif";ctx.fillText("C"+(Math.floor(m/12)-1),xs[m]+2,H-4);}
+  });
+  for(let m=LOW;m<=HIGH;m++) if(isBlack(m)){ctx.fillStyle=color[m]||"#16181d";ctx.fillRect(xs[m],fallH,bw,bh);}
+}
+function tick(){
+  const tg=(!done&&steps[pos])?steps[pos].t:viewT;
+  viewT+=(tg-viewT)*0.3;
+  if(Math.abs(tg-viewT)<0.002) viewT=tg;
+  draw();
+  anim=(viewT!==tg)?requestAnimationFrame(tick):0;
+}
+function kick(){ if(!anim) anim=requestAnimationFrame(tick); }
+function stat(){ $("stat").textContent=total?(Math.min(pos+1,total)+" / "+total+" · Fehlgriffe "+errors):""; }
+function want(){
+  if(done){ $("want").textContent="Geschafft! Fehlgriffe: "+errors; return; }
+  $("want").textContent=req.size?[...req].sort((a,b)=>a-b).map(name).join(" + "):"";
+}
+function scrollScore(){
+  if(!osmd) return;
+  const el=osmd.cursor.cursorElement; if(!el) return;
+  const x=parseFloat(el.style.left)||el.offsetLeft||0;
+  $("score").style.transform="translateX("+($("scorewrap").clientWidth*0.5-x)+"px)";
+}
+function stepNotes(){
+  const r=[];
+  for(const n of osmd.cursor.NotesUnderCursor()){
+    if(n.isRest()) continue;
+    if(n.NoteTie && n.NoteTie.StartNote!==n) continue;
+    const st=n.ParentStaffEntry&&n.ParentStaffEntry.ParentStaff;
+    r.push({m:n.halfTone+12,h:(st&&st.idInMusicSheet)?1:0,len:(n.Length&&n.Length.RealValue)||0.25});
+  }
+  return r;
+}
+function setStep(){ req=new Set(steps[pos].notes.map(x=>x.m)); struck=new Set(); }
+function advance(){
+  if(!osmd||done) return;
+  do{
+    osmd.cursor.next(); pos++;
+    if(pos>=total){ done=true; break; }
+    setStep();
+  }while(req.size===0);
+  want(); stat(); scrollScore(); kick(); draw();
+}
+function begin(){
+  errors=0; done=false; steps=[];
+  osmd.cursor.reset(); osmd.cursor.show();
+  const it=osmd.cursor.Iterator;
+  while(!it.EndReached){
+    const ts=it.CurrentEnrolledTimestamp||it.CurrentSourceTimestamp;
+    steps.push({t:(ts&&ts.RealValue!==undefined)?ts.RealValue:null,notes:stepNotes()});
+    osmd.cursor.next();
+  }
+  if(steps.some(s=>s.t===null)) steps.forEach((s,i)=>{s.t=i*0.25;s.notes.forEach(n=>{n.len=0.25;});});
+  total=steps.length;
+  osmd.cursor.reset(); osmd.cursor.show();
+  pos=0; setStep(); viewT=steps[0].t;
+  if(req.size===0) advance(); else { want(); stat(); scrollScore(); draw(); }
+}
+function layoutScore(){
+  osmd.zoom=Math.max(0.3,Math.min(3,$("scorewrap").clientHeight/250*noteF));
+  osmd.render(); osmd.cursor.show();
+}
+async function loadScore(data){
+  $("score").innerHTML=""; $("score").style.transform="";
+  osmd=new opensheetmusicdisplay.OpenSheetMusicDisplay($("score"),{autoResize:false,drawTitle:false,renderSingleHorizontalStaffline:true,followCursor:false,cursorsOptions:[{type:0,color:"#8b5cf6",alpha:0.55,follow:false}]});
+  await osmd.load(data);
+  layoutScore();
+  begin();
+}
+function onMsg(e){
+  const [st,n,v]=e.data,c=st&0xF0;
+  if(c===0x80||(c===0x90&&v===0)){ held.delete(n); draw(); return; }
+  if(c!==0x90) return;
+  held.add(n);
+  if(osmd&&!done){
+    if(req.has(n)){
+      struck.add(n);
+      if([...req].every(x=>struck.has(x))){ advance(); return; }
+    } else { errors++; stat(); }
+  }
+  draw();
+}
+async function initMidi(){
+  const el=$("midi");
+  if(!navigator.requestMIDIAccess){ el.textContent="Web MIDI fehlt: Chrome oder Edge nutzen"; el.className="bad"; return; }
+  try{
+    const acc=await navigator.requestMIDIAccess();
+    const bind=()=>{
+      const list=[...acc.inputs.values()];
+      list.forEach(i=>i.onmidimessage=onMsg);
+      el.textContent=list.length?("MIDI: "+list.map(i=>i.name).join(", ")):"Kein MIDI-Gerät, Keyboard per USB anschließen";
+      el.className=list.length?"ok":"bad";
+    };
+    bind(); acc.onstatechange=bind;
+  }catch(err){
+    el.textContent="MIDI blockiert ("+err.name+"): Seite direkt in Chrome öffnen und erlauben";
+    el.className="bad";
+  }
+}
+$("file").onchange=e=>{
+  const f=e.target.files[0]; if(!f) return;
+  const r=new FileReader();
+  r.onload=()=>loadScore(r.result).catch(err=>{ $("want").textContent="Datei nicht lesbar"; });
+  if(/\.mxl$/i.test(f.name)) r.readAsBinaryString(f); else r.readAsText(f);
+};
+$("demo").onclick=()=>loadScore(DEMO);
+$("restart").onclick=()=>{ if(osmd) begin(); };
+$("skip").onclick=advance;
+$("conn").onclick=initMidi;
+$("full").onclick=async()=>{
+  try{ await document.documentElement.requestFullscreen(); }
+  catch(e){ $("midi").textContent="Vollbild hier blockiert, Seite direkt im Browser öffnen"; $("midi").className="bad"; return; }
+  try{ await screen.orientation.lock("landscape"); }catch(e){}
+};
+$("tg").onclick=()=>{ document.body.classList.toggle("nobar"); setTimeout(()=>window.dispatchEvent(new Event("resize")),50); };
+let rz=0;
+window.addEventListener("resize",()=>{
+  draw();
+  clearTimeout(rz);
+  rz=setTimeout(()=>{
+    if(!osmd||!steps.length) return;
+    layoutScore(); osmd.cursor.reset();
+    for(let i=0;i<pos&&i<total;i++) osmd.cursor.next();
+    scrollScore();
+  },250);
+});
+draw();
+let noteF=1;
+function applySettings(){
+  const k=Number($("zk").value);
+  document.documentElement.style.setProperty("--k",k);
+  document.documentElement.style.setProperty("--s",100-k);
+  noteF=Number($("zn").value);
+  try{ localStorage.setItem("kbset",JSON.stringify({k:$("zk").value,n:$("zn").value})); }catch(e){}
+  draw();
+  window.dispatchEvent(new Event("resize"));
+}
+try{ const sv=JSON.parse(localStorage.getItem("kbset")||"null"); if(sv){ $("zk").value=sv.k; $("zn").value=sv.n; } }catch(e){}
+$("zk").oninput=applySettings; $("zn").oninput=applySettings;
+applySettings();
+initMidi();
+</script>
+</body>
+</html>
